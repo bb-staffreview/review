@@ -25,26 +25,79 @@ const f1 = x => x == null ? "—" : x.toFixed(1);
 function toast(msg){ const t = el("div", {class:"card", style:"position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9;margin:0", text:msg}); document.body.append(t); setTimeout(()=>t.remove(), 2500) }
 
 /* ---------- 登入 ---------- */
-function viewLogin(msg){
-  const email = el("input", {type:"email", autocomplete:"username", required:true, placeholder:"Email"});
-  const pw = el("input", {type:"password", autocomplete:"current-password", placeholder:"密碼"});
-  const note = el("p", {class:"small", text:msg || ""});
-  app.replaceChildren(el("div", {class:"card", style:"max-width:420px;margin:40px auto"},
-    el("h2", {text:"管理者登入"}),
-    el("p", {class:"muted small", text:"只有管理者白名單裡的帳號可以進入。"}),
-    el("div", {class:"field"}, email), el("div", {class:"field"}, pw),
-    el("button", {class:"btn primary", type:"button", style:"width:100%", onclick: async ()=>{
-      note.textContent = "登入中…";
+// 按鈕按下後立刻變成「處理中…」並停用，結果用醒目的提示框顯示
+async function withBusy(btn, label, fn){
+  const old = btn.textContent; btn.disabled = true; btn.textContent = label;
+  try { return await fn() } finally { btn.disabled = false; btn.textContent = old }
+}
+function msgBox(){ const n = el("div", {class:"msg", role:"status", "aria-live":"polite", hidden:true});
+  n.show = (text, kind) => { n.hidden = false; n.className = "msg " + (kind || ""); n.textContent = text }; return n }
+const adminUrl = () => location.origin + location.pathname;
+const pwOk = v => v.length >= 6;
+
+function viewLogin(mode = "login", preset = ""){
+  const email = el("input", {type:"email", autocomplete:"username", placeholder:"Email", value: preset || null});
+  const pw = el("input", {type:"password", autocomplete: mode === "signup" ? "new-password" : "current-password", placeholder: mode === "signup" ? "自己設定一組密碼（至少 6 碼）" : "密碼"});
+  const note = msgBox();
+  const sw = (m, t) => el("button", {class:"btn link", type:"button", onclick:()=>viewLogin(m, email.value.trim())}, t);
+  const card = el("div", {class:"card", style:"max-width:420px;margin:40px auto"});
+  if (mode === "login"){
+    const go = el("button", {class:"btn primary", type:"button", style:"width:100%"}, "登入");
+    go.onclick = () => withBusy(go, "登入中…", async ()=>{
+      if (!email.value.trim() || !pw.value) return note.show("請輸入 Email 和密碼", "warn");
       const {error} = await sb.auth.signInWithPassword({email: email.value.trim(), password: pw.value});
-      note.textContent = error ? "登入失敗：請確認 Email 和密碼。第一次使用請按下面的按鈕。" : "";
-      if (!error) start();
-    }}, "登入"),
-    el("button", {class:"btn", type:"button", style:"width:100%;margin-top:8px", onclick: async ()=>{
-      if (!email.value.trim()) { note.textContent = "請先輸入 Email"; return }
-      const {error} = await sb.auth.signInWithOtp({email: email.value.trim(), options:{emailRedirectTo: location.href.split("#")[0]}});
-      note.textContent = error ? "寄送失敗：" + error.message : "已寄出登入連結，請到信箱點連結。登入後可在「管理者」分頁設定密碼。";
-    }}, "第一次使用／忘記密碼：寄登入連結到信箱"),
-    note));
+      if (error) return note.show("登入失敗：Email 或密碼不對。第一次使用請按下面「第一次使用：設定密碼」。", "warn");
+      note.show("登入成功，載入中…", "ok"); start();
+    });
+    pw.addEventListener("keydown", ev => { if (ev.key === "Enter") go.click() });
+    card.append(el("h2", {text:"管理者登入"}), el("p", {class:"muted small", text:"只有管理者白名單裡的帳號可以進入。"}),
+      el("div", {class:"field"}, email), el("div", {class:"field"}, pw), go, note,
+      el("p", {class:"small center"}, sw("signup", "第一次使用：設定密碼"), "｜", sw("forgot", "忘記密碼")));
+  } else if (mode === "signup"){
+    const go = el("button", {class:"btn primary", type:"button", style:"width:100%"}, "設定密碼並寄出確認信");
+    go.onclick = () => withBusy(go, "寄送中…", async ()=>{
+      const e = email.value.trim();
+      if (!e) return note.show("請輸入 Email", "warn");
+      if (!pwOk(pw.value)) return note.show("密碼至少 6 碼", "warn");
+      const {data, error} = await sb.auth.signUp({email: e, password: pw.value, options:{emailRedirectTo: adminUrl()}});
+      if (error) return note.show("設定失敗：" + error.message, "warn");
+      if (data?.session){ note.show("設定完成，登入中…", "ok"); return start() }
+      if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0)
+        return note.show("這個 Email 已經有帳號了。請改按「忘記密碼」重新設定密碼。", "warn");
+      note.show(`已寄出確認信到 ${e}。請到信箱點信裡的確認連結（信是英文的，標題類似 Confirm Your Signup），完成後回到這頁用剛剛設定的密碼登入。`, "ok");
+    });
+    card.append(el("h2", {text:"第一次使用：設定密碼"}),
+      el("p", {class:"muted small", text:"輸入你的 Email，自己設定一組密碼。系統會寄一封確認信，點信裡的連結確認後，就能用這組密碼登入。"}),
+      el("div", {class:"field"}, email), el("div", {class:"field"}, pw), go, note, el("p", {class:"small center"}, sw("login", "‹ 回到登入")));
+  } else {
+    const go = el("button", {class:"btn primary", type:"button", style:"width:100%"}, "寄出重設密碼信");
+    go.onclick = () => withBusy(go, "寄送中…", async ()=>{
+      const e = email.value.trim(); if (!e) return note.show("請輸入 Email", "warn");
+      const {error} = await sb.auth.resetPasswordForEmail(e, {redirectTo: adminUrl()});
+      if (error) return note.show("寄送失敗：" + error.message + "（同一個 Email 一小時內只能寄幾次，請稍後再試）", "warn");
+      note.show(`已寄出到 ${e}。請到信箱點信裡的連結（英文信，標題類似 Reset Your Password），會回到這個後台讓你設定新密碼。`, "ok");
+    });
+    card.append(el("h2", {text:"忘記密碼"}),
+      el("p", {class:"muted small", text:"輸入 Email，系統會寄一封信。點信裡的連結後，會直接開到設定新密碼的畫面。"}),
+      el("div", {class:"field"}, email), go, note, el("p", {class:"small center"}, sw("login", "‹ 回到登入")));
+  }
+  app.replaceChildren(card);
+}
+function viewNewPassword(){
+  const pw = el("input", {type:"password", autocomplete:"new-password", placeholder:"新密碼（至少 6 碼）"});
+  const pw2 = el("input", {type:"password", autocomplete:"new-password", placeholder:"再輸入一次"});
+  const note = msgBox();
+  const go = el("button", {class:"btn primary", type:"button", style:"width:100%"}, "儲存新密碼");
+  go.onclick = () => withBusy(go, "儲存中…", async ()=>{
+    if (!pwOk(pw.value)) return note.show("密碼至少 6 碼", "warn");
+    if (pw.value !== pw2.value) return note.show("兩次輸入的密碼不一樣", "warn");
+    const {error} = await sb.auth.updateUser({password: pw.value});
+    if (error) return note.show("儲存失敗：" + error.message, "warn");
+    note.show("新密碼已設定，之後用 Email＋這組密碼登入。", "ok");
+    history.replaceState(null, "", adminUrl()); setTimeout(start, 1200);
+  });
+  app.replaceChildren(el("div", {class:"card", style:"max-width:420px;margin:40px auto"}, el("h2", {text:"設定新密碼"}),
+    el("div", {class:"field"}, pw), el("div", {class:"field"}, pw2), go, note));
 }
 
 /* ---------- 讀資料 ---------- */
@@ -296,7 +349,7 @@ function viewAdmins(){
   const pw = el("input", {type:"password", autocomplete:"new-password", minlength:"6", placeholder:"新密碼（至少 6 碼）"});
   return el("div", {},
     el("div", {class:"card"}, el("h3", {text:"管理者白名單"}),
-      el("p", {class:"small muted", text:"名單裡的 Email 登入後可以看到所有評比內容。交接時先加新的人，確認他能登入後再移除舊的。新管理者第一次登入請用「寄登入連結」，進來後再設定密碼。"}),
+      el("p", {class:"small muted", text:"名單裡的 Email 登入後可以看到所有評比內容。交接時先加新的人，確認他能登入後再移除舊的。新管理者第一次使用，請在登入頁按「第一次使用：設定密碼」，自己設定密碼並點確認信。"}),
       el("table", {}, el("tbody", {}, D.admins.map(a => el("tr", {}, el("td", {text:a.email}), el("td", {class:"muted small", text:a.note || ""}),
         el("td", {}, el("button", {class:"btn link", type:"button", onclick: async ()=>{
           if (D.admins.length <= 1) return toast("至少要保留一位管理者");
@@ -306,8 +359,12 @@ function viewAdmins(){
         const e = email.value.trim().toLowerCase(); if (!e.includes("@")) return toast("請輸入 Email");
         const {error} = await sb.from("sr_admins").insert({email:e}); if (error) return toast("新增失敗：" + error.message); await loadAll(); render(); toast("已加入"); }}, "加入"))),
     el("div", {class:"card"}, el("h3", {text:"設定我的密碼"}), el("div", {class:"row"}, el("div", {style:"flex:1"}, pw),
-      el("button", {class:"btn", type:"button", onclick: async ()=>{ const {error} = await sb.auth.updateUser({password: pw.value}); toast(error ? "設定失敗：" + error.message : "密碼已設定"); pw.value = "" }}, "儲存密碼"))));
+      el("button", {class:"btn", type:"button", onclick: ev => withBusy(ev.currentTarget, "儲存中…", async ()=>{ if (!pwOk(pw.value)) return toast("密碼至少 6 碼"); const {error} = await sb.auth.updateUser({password: pw.value}); toast(error ? "設定失敗：" + error.message : "密碼已設定"); pw.value = "" })}, "儲存密碼"))));
 }
 
-sb.auth.onAuthStateChange(ev => { if (ev === "SIGNED_IN" && !D.cycle) setTimeout(start, 0) });
-start();
+let recovering = /type=recovery/.test(location.hash);
+sb.auth.onAuthStateChange(ev => {
+  if (ev === "PASSWORD_RECOVERY"){ recovering = true; setTimeout(viewNewPassword, 0); return }
+  if (ev === "SIGNED_IN" && !D.cycle && !recovering) setTimeout(start, 0);
+});
+if (recovering) viewNewPassword(); else start();
