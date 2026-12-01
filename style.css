@@ -62,3 +62,5 @@ input[type=email],input[type=password],input[type=datetime-local]{width:100%;bor
 .msg.ok{background:var(--ok-bg);color:var(--ok)} .msg.warn{background:var(--warn-bg);color:var(--warn)}
 .btn:disabled{cursor:progress}
 .btn:active:not(:disabled){transform:scale(.98)}
+.radars{display:flex;flex-wrap:wrap;gap:16px;justify-content:center}
+.radars canvas{border-radius:10px}

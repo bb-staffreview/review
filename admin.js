@@ -173,6 +173,56 @@ function viewProgress(){
       el("tbody", {}, rows.sort((a, b) => (a.d === a.n) - (b.d === b.n)).map(r => r.tr)))));
 }
 
+
+/* ---------- 雷達圖（網頁與 Word 共用，用 canvas 畫） ---------- */
+const axisName = t => t.replace(/^[一二三四五六七八九十]、/, "").replace(/\s+[A-Za-z].*$/, "");
+function radarData(pid){
+  const g = received(pid), sm = summaryRows(pid), out = [];
+  const sd = [];
+  if (g.self.length) sd.push({label: g.self.length > 1 ? "自評（平均）" : "自評", values: sm.selfDown.map(r => r[3])});
+  if (g.down.length) sd.push({label: "主管評", values: sm.selfDown.map(r => r[2])});
+  if (sd.length) out.push({title: "自評 vs 主管評", axes: sm.selfDown.map(r => axisName(r[0])), series: sd});
+  if (g.up.length) out.push({title: "同工評這位主管", axes: sm.up.map(r => axisName(r[0])), series: [{label: `同工評（${g.up.length} 份平均）`, values: sm.up.map(r => r[1])}]});
+  return out;
+}
+function drawRadar(chart, theme){
+  const W0 = 420, H0 = 380, dpr = 2;
+  const cv = document.createElement("canvas"); cv.width = W0 * dpr; cv.height = H0 * dpr;
+  cv.style.width = "100%"; cv.style.maxWidth = W0 + "px"; cv.setAttribute("role", "img");
+  cv.setAttribute("aria-label", chart.title + "：" + chart.series.map(s => s.label + " " + s.values.map((v, i) => chart.axes[i] + (v == null ? "無" : v.toFixed(1))).join("、")).join("；"));
+  const c = cv.getContext("2d"); c.scale(dpr, dpr);
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  const T = theme === "print" ? {bg:"#ffffff", fg:"#1d2330", muted:"#6a7180", line:"#d9d6cf", colors:["#2f5d8c", "#c46a1a"]}
+    : {bg:css("--surface"), fg:css("--fg"), muted:css("--muted"), line:css("--line"), colors:[css("--accent"), "#d98a3a"]};
+  c.fillStyle = T.bg; c.fillRect(0, 0, W0, H0);
+  const cx = W0 / 2, cy = 190, R = 120, n = chart.axes.length, ang = i => -Math.PI / 2 + i * 2 * Math.PI / n;
+  const pt = (i, v) => [cx + Math.cos(ang(i)) * R * v / 5, cy + Math.sin(ang(i)) * R * v / 5];
+  c.font = "600 15px 'PingFang TC','Noto Sans TC','Microsoft JhengHei',sans-serif"; c.fillStyle = T.fg; c.textAlign = "center";
+  c.fillText(chart.title, cx, 22);
+  c.lineWidth = 1; c.strokeStyle = T.line;
+  for (let lv = 1; lv <= 5; lv++){ c.beginPath(); for (let i = 0; i <= n; i++){ const [x, y] = pt(i % n, lv); i ? c.lineTo(x, y) : c.moveTo(x, y) } c.stroke() }
+  for (let i = 0; i < n; i++){ const [x, y] = pt(i, 5); c.beginPath(); c.moveTo(cx, cy); c.lineTo(x, y); c.stroke() }
+  c.font = "11px sans-serif"; c.fillStyle = T.muted; c.textAlign = "left";
+  for (let lv = 1; lv <= 5; lv++){ const [x, y] = pt(0, lv); c.fillText(String(lv), x + 4, y + 4) }
+  c.font = "13px 'PingFang TC','Noto Sans TC','Microsoft JhengHei',sans-serif"; c.fillStyle = T.fg;
+  chart.axes.forEach((a, i) => { const [x, y] = pt(i, 5.9); c.textAlign = Math.abs(x - cx) < 8 ? "center" : x > cx ? "left" : "right"; c.fillText(a, x, y + 5) });
+  chart.series.forEach((s, si) => {
+    const col = T.colors[si % T.colors.length];
+    c.beginPath(); s.values.forEach((v, i) => { const [x, y] = pt(i, v || 0); i ? c.lineTo(x, y) : c.moveTo(x, y) }); c.closePath();
+    c.globalAlpha = .18; c.fillStyle = col; c.fill(); c.globalAlpha = 1; c.strokeStyle = col; c.lineWidth = 2.5; c.stroke();
+    s.values.forEach((v, i) => { if (v == null) return; const [x, y] = pt(i, v); c.beginPath(); c.arc(x, y, 3.5, 0, 7); c.fillStyle = col; c.fill() });
+  });
+  // 圖例
+  c.font = "13px 'PingFang TC','Noto Sans TC','Microsoft JhengHei',sans-serif"; c.textAlign = "left";
+  let lx = cx - chart.series.reduce((w, s) => w + c.measureText(s.label).width + 34, 0) / 2;
+  chart.series.forEach((s, si) => { c.fillStyle = T.colors[si % T.colors.length]; c.fillRect(lx, H0 - 22, 14, 14); c.fillStyle = T.fg; c.fillText(s.label, lx + 20, H0 - 10); lx += c.measureText(s.label).width + 34 });
+  return cv;
+}
+function radarPng(chart){
+  const b64 = drawRadar(chart, "print").toDataURL("image/png").split(",")[1];
+  const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u;
+}
+
 /* ---------- 個人報告 ---------- */
 function sectionScores(kind, answers){
   return FORMS[kind].sections.map((s, si) => s.items.length ? avg(s.items.map((_, i) => answers[`r${si+1}_${i+1}`])) : null);
@@ -233,6 +283,8 @@ function viewPerson(){
           el("td", {class: a != null && b != null && Math.abs(a - b) >= 1 ? "err" : "", text: a != null && b != null ? (a - b > 0 ? "+" : "") + (a - b).toFixed(1) : "—"}))))),
       el("p", {class:"small muted", text:"差距 = 自評（多份時取平均）− 主管評；相差 1 分以上標紅，可作為面談重點。"}),
       g.up.length ? el("div", {}, el("h3", {style:"margin-top:16px", text:"同工評這位主管"}), el("table", {}, el("tbody", {}, sm.up.map(([t, a]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)})))))) : null));
+  const charts = radarData(sel);
+  if (charts.length) out.append(el("div", {class:"card"}, el("h3", {text:"雷達圖"}), el("div", {class:"radars"}, charts.map(ch => drawRadar(ch, "screen")))));
   out.append(el("h3", {style:"margin-top:24px", text:`一、${nameOf(sel)} 被評的內容`}));
   g.self.forEach(r => out.append(respView(r, selfLabel(r))));
   g.down.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
@@ -263,7 +315,7 @@ function respParagraphs(r, label){
   ps.push(P(`送出時間：${fmt(r.submitted_at)}　評分：1 幾乎沒有做到／2 較少做到／3 基本做到／4 大多能做到／5 持續且明確做到${f.na ? "／N/A 不適用" : ""}`, {run:{size:18, color:"666666"}}));
   f.sections.forEach((s, si) => {
     ps.push(H(s.title, W.HeadingLevel.HEADING_3));
-    s.items.forEach((t, i) => ps.push(new W.Paragraph({spacing:{after:60}, children:[new W.TextRun({text:`${i+1}. ${t}　`}), new W.TextRun({text:`【${r.answers[`r${si+1}_${i+1}`] ?? "未填"}】`, bold:true})]})));
+    s.items.forEach((t, i) => ps.push(new W.Paragraph({spacing:{after:60}, children:[new W.TextRun({text:`【${r.answers[`r${si+1}_${i+1}`] ?? "未填"}】`, bold:true}), new W.TextRun({text:`　${i+1}. ${t}`})]})));
     (s.open || []).forEach((t, i) => {
       ps.push(P((s.items.length ? (s.open.length > 1 ? `開放題 ${i+1}：` : "開放題：") : `${i+1}. `) + t.split("\n")[0], {run:{bold:true}}));
       String(r.answers[`o${si+1}_${i+1}`] || "（未填）").split("\n").forEach(line => ps.push(P(line, {indent:{left:360}})));
@@ -289,6 +341,7 @@ function docForPerson(pid){
   ch.push(H("分數總覽（各面向平均）", W.HeadingLevel.HEADING_1));
   ch.push(tableOf(["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"], sm.selfDown.map(([t, svs, b, a]) => [t, ...(svs.length ? svs : [null]).map(f1), f1(b), a != null && b != null ? (a - b).toFixed(1) : "—"])));
   if (g.up.length){ ch.push(H("同工評這位主管（平均）", W.HeadingLevel.HEADING_2)); ch.push(tableOf(["面向", "平均"], sm.up.map(([t, a]) => [t, f1(a)]))) }
+  radarData(pid).forEach(c => ch.push(new W.Paragraph({alignment: W.AlignmentType.CENTER, spacing:{before:200, after:200}, children:[new W.ImageRun({data: radarPng(c), transformation:{width: 336, height: 304}})]})));
   if (g.self.length){ ch.push(H("一、自評", W.HeadingLevel.HEADING_1)); g.self.forEach(r => ch.push(...respParagraphs(r, g.self.length > 1 ? selfLabel(r) : ""))) }
   if (g.down.length){ ch.push(H("二、主管評同工", W.HeadingLevel.HEADING_1)); g.down.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
   if (g.up.length){ ch.push(H("三、同工評主管", W.HeadingLevel.HEADING_1)); g.up.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
