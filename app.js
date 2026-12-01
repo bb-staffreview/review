@@ -144,7 +144,7 @@ function viewForm(kind, ratee){
       const ta = el("textarea", {"aria-label":t.split("\n")[0], oninput:ev=>{ data.answers[k] = ev.target.value; save() }});
       ta.value = data.answers[k] || "";
       const [first, ...rest] = t.split("\n");
-      sec.append(el("div", {class:"q", id:"q-"+k}, el("p", {class:"qt"}, s.items.length ? "開放題：" : `${i+1}. `, first), rest.length ? el("p", {class:"small muted", text:rest.join("\n")}) : null, ta));
+      sec.append(el("div", {class:"q", id:"q-"+k}, el("p", {class:"qt"}, s.items.length ? (s.open.length > 1 ? `開放題 ${i+1}：` : "開放題：") : `${i+1}. `, first), rest.length ? el("p", {class:"small muted", text:rest.join("\n")}) : null, ta));
     });
     body.append(sec);
   });

@@ -198,7 +198,7 @@ function respParagraphs(r, label){
     ps.push(H(s.title, W.HeadingLevel.HEADING_3));
     s.items.forEach((t, i) => ps.push(new W.Paragraph({spacing:{after:60}, children:[new W.TextRun({text:`${i+1}. ${t}　`}), new W.TextRun({text:`【${r.answers[`r${si+1}_${i+1}`] ?? "未填"}】`, bold:true})]})));
     (s.open || []).forEach((t, i) => {
-      ps.push(P((s.items.length ? "開放題：" : `${i+1}. `) + t.split("\n")[0], {run:{bold:true}}));
+      ps.push(P((s.items.length ? (s.open.length > 1 ? `開放題 ${i+1}：` : "開放題：") : `${i+1}. `) + t.split("\n")[0], {run:{bold:true}}));
       String(r.answers[`o${si+1}_${i+1}`] || "（未填）").split("\n").forEach(line => ps.push(P(line, {indent:{left:360}})));
     });
   });
