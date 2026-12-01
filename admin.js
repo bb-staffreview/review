@@ -1,0 +1,313 @@
+/* 評比管理後台：白名單帳號登入（Email＋密碼），看進度、看內容、匯出 Word、管理名單與管理者 */
+const CFG = window.SR_CONFIG;
+const sb = supabase.createClient(CFG.supabaseUrl, CFG.supabaseKey);
+const $ = s => document.querySelector(s);
+const app = $("#app");
+const D = {cycle:null, people:[], pairs:[], resp:[], admins:[]};
+let tab = "progress", sel = null, anon = false;
+
+function el(tag, attrs = {}, ...kids){
+  const n = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)){
+    if (v == null || v === false) continue;
+    if (k === "class") n.className = v; else if (k === "text") n.textContent = v;
+    else if (k.startsWith("on")) n.addEventListener(k.slice(2), v); else n.setAttribute(k, v === true ? "" : v);
+  }
+  for (const k of kids.flat()) if (k != null) n.append(k.nodeType ? k : document.createTextNode(k));
+  return n;
+}
+const nameOf = id => D.people.find(p => p.id === id)?.name || "?";
+const respOf = (kind, rater, ratee) => D.resp.find(r => r.kind === kind && r.rater_id === rater && r.ratee_id === ratee);
+const KIND = {self:"自評", down:"主管評同工", up:"同工評主管"};
+const fmt = t => { const d = new Date(t); return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}` };
+const avg = a => { const v = a.filter(x => typeof x === "number"); return v.length ? v.reduce((s, x) => s + x, 0) / v.length : null };
+const f1 = x => x == null ? "—" : x.toFixed(1);
+function toast(msg){ const t = el("div", {class:"card", style:"position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:9;margin:0", text:msg}); document.body.append(t); setTimeout(()=>t.remove(), 2500) }
+
+/* ---------- 登入 ---------- */
+function viewLogin(msg){
+  const email = el("input", {type:"email", autocomplete:"username", required:true, placeholder:"Email"});
+  const pw = el("input", {type:"password", autocomplete:"current-password", placeholder:"密碼"});
+  const note = el("p", {class:"small", text:msg || ""});
+  app.replaceChildren(el("div", {class:"card", style:"max-width:420px;margin:40px auto"},
+    el("h2", {text:"管理者登入"}),
+    el("p", {class:"muted small", text:"只有管理者白名單裡的帳號可以進入。"}),
+    el("div", {class:"field"}, email), el("div", {class:"field"}, pw),
+    el("button", {class:"btn primary", type:"button", style:"width:100%", onclick: async ()=>{
+      note.textContent = "登入中…";
+      const {error} = await sb.auth.signInWithPassword({email: email.value.trim(), password: pw.value});
+      note.textContent = error ? "登入失敗：請確認 Email 和密碼。第一次使用請按下面的按鈕。" : "";
+      if (!error) start();
+    }}, "登入"),
+    el("button", {class:"btn", type:"button", style:"width:100%;margin-top:8px", onclick: async ()=>{
+      if (!email.value.trim()) { note.textContent = "請先輸入 Email"; return }
+      const {error} = await sb.auth.signInWithOtp({email: email.value.trim(), options:{emailRedirectTo: location.href.split("#")[0]}});
+      note.textContent = error ? "寄送失敗：" + error.message : "已寄出登入連結，請到信箱點連結。登入後可在「管理者」分頁設定密碼。";
+    }}, "第一次使用／忘記密碼：寄登入連結到信箱"),
+    note));
+}
+
+/* ---------- 讀資料 ---------- */
+async function loadAll(){
+  const [c, p, pr, r, a] = await Promise.all([
+    sb.from("sr_cycles").select("*").eq("id", CFG.cycle).maybeSingle(),
+    sb.from("sr_people").select("*").order("sort").order("id"),
+    sb.from("sr_pairs").select("*").eq("cycle", CFG.cycle),
+    sb.from("sr_responses").select("*").eq("cycle", CFG.cycle),
+    sb.from("sr_admins").select("*").order("created_at")]);
+  const err = [c, p, pr, r, a].find(x => x.error);
+  if (err) throw err.error;
+  D.cycle = c.data; D.people = p.data; D.pairs = pr.data; D.resp = r.data; D.admins = a.data;
+}
+let busy = false;
+async function start(){
+  if (busy) return; busy = true;
+  try { await startInner() } finally { busy = false }
+}
+async function startInner(){
+  const {data:{session}} = await sb.auth.getSession();
+  if (!session) return viewLogin();
+  $("#who").replaceChildren(session.user.email, " ", el("button", {class:"btn link", type:"button", onclick: async ()=>{ await sb.auth.signOut(); location.reload() }}, "登出"));
+  const {data: ok} = await sb.rpc("sr_is_admin");
+  if (!ok){ app.replaceChildren(el("div", {class:"card"}, el("h2", {text:"這個帳號不在管理者名單裡"}), el("p", {class:"muted", text:"請請現有管理者在「管理者」分頁把你的 Email 加進來，再重新整理。"}))); return }
+  try { await loadAll() } catch(e){ app.replaceChildren(el("div", {class:"card err", text:"讀取失敗：" + e.message})); return }
+  render();
+}
+
+/* ---------- 任務計算 ---------- */
+function tasksOf(pid){
+  const p = D.people.find(x => x.id === pid), t = [];
+  if (p?.self_required) t.push({kind:"self", rater:pid, ratee:pid});
+  D.pairs.filter(x => x.rater_id === pid).forEach(x => t.push({kind:x.kind, rater:pid, ratee:x.ratee_id}));
+  return t.map(x => ({...x, r: respOf(x.kind, x.rater, x.ratee)}));
+}
+const doneR = r => r && r.locked;
+
+/* ---------- 主畫面 ---------- */
+function render(){
+  const tabs = [["progress","填寫進度"],["person","個人報告"],["export","匯出"],["roster","名單設定"],["admins","管理者"]];
+  const body = {progress:viewProgress, person:viewPerson, export:viewExport, roster:viewRoster, admins:viewAdmins}[tab]();
+  app.replaceChildren(
+    el("div", {class:"row"}, el("h2", {style:"margin:0;flex:1", text:D.cycle?.title || "評比"}),
+      el("span", {class:"muted small", text:`截止 ${D.cycle ? fmt(D.cycle.deadline) : ""}${D.cycle && !D.cycle.open ? "（已關閉）" : ""}`}),
+      el("button", {class:"btn", type:"button", onclick: async ()=>{ await loadAll(); render(); toast("已更新") }}, "重新整理")),
+    el("div", {class:"tabs", role:"tablist"}, tabs.map(([k, l]) => el("button", {type:"button", "aria-pressed":String(tab === k), onclick:()=>{ tab = k; render() }}, l))),
+    body);
+}
+
+function viewProgress(){
+  const act = D.people.filter(p => p.active);
+  let all = 0, done = 0;
+  const rows = act.map(p => {
+    const t = tasksOf(p.id); all += t.length; const d = t.filter(x => doneR(x.r)).length; done += d;
+    const cell = kind => { const k = t.filter(x => x.kind === kind); if (!k.length) return el("td", {class:"no", text:"—"});
+      const dd = k.filter(x => doneR(x.r)).length; return el("td", {class: dd === k.length ? "ok" : "", text: kind === "self" ? (dd ? "✓" : "未交") : `${dd}/${k.length}`}) };
+    return {p, d, n:t.length, tr: el("tr", {}, el("td", {}, el("button", {class:"btn link", type:"button", onclick:()=>{ sel = p.id; tab = "person"; render() }}, p.name)),
+      cell("self"), cell("up"), cell("down"), el("td", {class: d === t.length ? "ok" : "", text: d === t.length ? "全部完成" : `${d}/${t.length}`}))};
+  });
+  const pending = rows.filter(r => r.d < r.n);
+  const pendText = pending.map(r => { const t = tasksOf(r.p.id).filter(x => !doneR(x.r));
+    return `${r.p.name}：` + t.map(x => x.kind === "self" ? "自評" : `${x.kind === "up" ? "評主管" : "評同工"}（${nameOf(x.ratee)}）`).join("、") }).join("\n");
+  return el("div", {},
+    el("div", {class:"card"}, el("h3", {text:`整體進度：${done}/${all} 份（${all ? Math.round(100 * done / all) : 0}%）`}),
+      el("div", {class:"bar"}, el("i", {style:`width:${all ? 100 * done / all : 0}%`})),
+      el("p", {class:"small muted", text:`還沒完成的同工 ${pending.length} 位。可以複製下面的名單貼到 LINE 提醒。`}),
+      el("button", {class:"btn", type:"button", onclick: async ()=>{ try { await navigator.clipboard.writeText("【年度評比提醒】截止 " + fmt(D.cycle.deadline) + "\n" + pendText); toast("已複製未完成名單") } catch(e){ prompt("請複製：", pendText) } }}, "複製未完成名單")),
+    el("div", {class:"card tw"}, el("table", {}, el("thead", {}, el("tr", {}, ["同工", "自評", "評主管", "評同工", "合計"].map(h => el("th", {text:h})))),
+      el("tbody", {}, rows.sort((a, b) => (a.d === a.n) - (b.d === b.n)).map(r => r.tr)))));
+}
+
+/* ---------- 個人報告 ---------- */
+function sectionScores(kind, answers){
+  return FORMS[kind].sections.map((s, si) => s.items.length ? avg(s.items.map((_, i) => answers[`r${si+1}_${i+1}`])) : null);
+}
+function received(pid){
+  return {
+    self: D.resp.filter(r => r.kind === "self" && r.rater_id === pid && r.locked),
+    down: D.resp.filter(r => r.kind === "down" && r.ratee_id === pid && r.locked),
+    up: D.resp.filter(r => r.kind === "up" && r.ratee_id === pid && r.locked)};
+}
+function summaryRows(pid){
+  const g = received(pid), out = {selfDown:[], up:[]};
+  FORMS.self.sections.forEach((s, si) => { if (!s.items.length) return;
+    const sv = g.self[0] ? sectionScores("self", g.self[0].answers)[si] : null;
+    const dv = avg(g.down.map(r => sectionScores("down", r.answers)[si]));
+    out.selfDown.push([s.title, sv, dv]); });
+  FORMS.up.sections.forEach((s, si) => { if (!s.items.length) return;
+    out.up.push([s.title, avg(g.up.map(r => sectionScores("up", r.answers)[si]))]); });
+  return out;
+}
+function raterLabel(r, i){ return r.kind === "self" ? nameOf(r.rater_id) : anon ? `${r.kind === "up" ? "同工" : "主管"} ${String.fromCharCode(65 + i)}` : nameOf(r.rater_id) }
+function respView(r, label){
+  const f = FORMS[r.kind];
+  const box = el("div", {class:"card"}, el("div", {class:"row"},
+    el("h3", {style:"flex:1;margin:0", text:`${KIND[r.kind]}｜填寫人：${label}${r.kind !== "self" ? "　評估對象：" + nameOf(r.ratee_id) : ""}`}),
+    el("span", {class:"small muted", text:"送出 " + fmt(r.submitted_at)}),
+    el("button", {class:"btn", type:"button", onclick:()=>downloadDoc(docForResponse(r, label), `${nameOf(r.ratee_id)}_${KIND[r.kind]}_${label}.docx`)}, "匯出 Word"),
+    el("button", {class:"btn", type:"button", onclick: async ()=>{
+      if (!confirm(`解鎖後，${nameOf(r.rater_id)} 可以重新填寫並送出這份表（舊內容會被新內容取代）。確定？`)) return;
+      const {error} = await sb.from("sr_responses").update({locked:false}).eq("id", r.id);
+      if (error) return toast("解鎖失敗：" + error.message); r.locked = false; render(); toast("已解鎖，請通知他重新填寫"); }}, "解鎖重填"),
+    el("button", {class:"btn", type:"button", onclick: async ()=>{
+      if (!confirm(`永久刪除 ${nameOf(r.rater_id)} 的這份「${KIND[r.kind]}」？刪除後無法復原，他需要重新填寫。`)) return;
+      const {error} = await sb.from("sr_responses").delete().eq("id", r.id);
+      if (error) return toast("刪除失敗：" + error.message); D.resp = D.resp.filter(x => x !== r); render(); toast("已刪除"); }}, "刪除")));
+  Object.entries(r.meta || {}).forEach(([k, v]) => { const m = f.meta.find(x => x.k === k); if (m && v) box.append(el("p", {class:"small", text:`${m.label}：${v}`})) });
+  f.sections.forEach((s, si) => {
+    box.append(el("h4", {text:s.title}));
+    s.items.forEach((t, i) => box.append(el("div", {class:"small"}, el("span", {class:"score", text:String(r.answers[`r${si+1}_${i+1}`] ?? "—")}), ` ${i+1}. ${t}`)));
+    (s.open || []).forEach((t, i) => { box.append(el("p", {class:"small muted", style:"margin:8px 0 0", text:t.split("\n")[0]}), el("div", {class:"ans", text:r.answers[`o${si+1}_${i+1}`] || "（未填）"})) });
+  });
+  return box;
+}
+function viewPerson(){
+  const act = D.people.filter(p => p.active);
+  if (!sel) sel = act[0]?.id;
+  const pick = el("select", {class:"big", onchange:ev=>{ sel = +ev.target.value; render() }}, act.map(p => el("option", {value:String(p.id), selected: p.id === sel ? true : null, text:p.name})));
+  const g = received(sel), sm = summaryRows(sel);
+  const anonBox = el("label", {class:"row small"}, el("input", {type:"checkbox", checked: anon ? true : null, onchange:ev=>{ anon = ev.target.checked; render() }}), "匿名顯示（隱藏填寫人姓名）");
+  const out = el("div", {},
+    el("div", {class:"card"}, el("div", {class:"row"}, el("div", {style:"flex:1;min-width:200px"}, pick), anonBox,
+      el("button", {class:"btn primary", type:"button", onclick:()=>downloadDoc(docForPerson(sel), `${nameOf(sel)}_${CFG.cycle}年度評比.docx`)}, "匯出這位同工的完整 Word")),
+      el("p", {class:"small muted", text:`收到：自評 ${g.self.length} 份、主管評 ${g.down.length} 份、同工評他（主管）${g.up.length} 份`})),
+    el("div", {class:"card tw"}, el("h3", {text:"分數總覽（各面向平均）"}),
+      el("table", {}, el("thead", {}, el("tr", {}, ["面向", "自評", "主管評", "差距"].map(h => el("th", {text:h})))),
+        el("tbody", {}, sm.selfDown.map(([t, a, b]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)}), el("td", {text:f1(b)}),
+          el("td", {class: a != null && b != null && Math.abs(a - b) >= 1 ? "err" : "", text: a != null && b != null ? (a - b > 0 ? "+" : "") + (a - b).toFixed(1) : "—"}))))),
+      el("p", {class:"small muted", text:"差距 = 自評 − 主管評；相差 1 分以上標紅，可作為面談重點。"}),
+      g.up.length ? el("div", {}, el("h3", {style:"margin-top:16px", text:"同工評這位主管"}), el("table", {}, el("tbody", {}, sm.up.map(([t, a]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)})))))) : null));
+  g.self.forEach(r => out.append(respView(r, raterLabel(r, 0))));
+  g.down.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
+  g.up.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
+  return out;
+}
+
+/* ---------- Word ---------- */
+const W = window.docx;
+const P = (text, o = {}) => new W.Paragraph({spacing:{after:80}, ...o, children:[new W.TextRun({text, ...(o.run || {})})]});
+const H = (text, level) => new W.Paragraph({text, heading: level, spacing:{before:200, after:100}});
+function respParagraphs(r, label){
+  const f = FORMS[r.kind], ps = [];
+  ps.push(H(f.title + (label ? `（填寫人：${label}）` : ""), W.HeadingLevel.HEADING_2));
+  if (r.kind === "self") ps.push(P(`姓名：${nameOf(r.rater_id)}`));
+  if (r.kind === "down") ps.push(P(`主管姓名：${label}　評估對象：${nameOf(r.ratee_id)}`));
+  if (r.kind === "up") ps.push(P(`評估的主管：${nameOf(r.ratee_id)}`));
+  f.meta.forEach(m => ps.push(P(`${m.label}：${r.meta?.[m.k] || ""}`)));
+  ps.push(P(`送出時間：${fmt(r.submitted_at)}　評分：1 幾乎沒有做到／2 較少做到／3 基本做到／4 大多能做到／5 持續且明確做到${f.na ? "／N/A 不適用" : ""}`, {run:{size:18, color:"666666"}}));
+  f.sections.forEach((s, si) => {
+    ps.push(H(s.title, W.HeadingLevel.HEADING_3));
+    s.items.forEach((t, i) => ps.push(new W.Paragraph({spacing:{after:60}, children:[new W.TextRun({text:`${i+1}. ${t}　`}), new W.TextRun({text:`【${r.answers[`r${si+1}_${i+1}`] ?? "未填"}】`, bold:true})]})));
+    (s.open || []).forEach((t, i) => {
+      ps.push(P((s.items.length ? "開放題：" : `${i+1}. `) + t.split("\n")[0], {run:{bold:true}}));
+      String(r.answers[`o${si+1}_${i+1}`] || "（未填）").split("\n").forEach(line => ps.push(P(line, {indent:{left:360}})));
+    });
+  });
+  return ps;
+}
+function cellT(t, bold){ return new W.TableCell({children:[new W.Paragraph({children:[new W.TextRun({text:t, bold})]})]}) }
+function tableOf(head, rows){ return new W.Table({width:{size:100, type:W.WidthType.PERCENTAGE}, rows:[new W.TableRow({children:head.map(h => cellT(h, true))}), ...rows.map(r => new W.TableRow({children:r.map(c => cellT(c))}))]}) }
+function docForResponse(r, label){ return new W.Document({styles:{default:{document:{run:{font:"Microsoft JhengHei", size:22}}}}, sections:[{children: respParagraphs(r, label)}]}) }
+function docForPerson(pid){
+  const g = received(pid), sm = summaryRows(pid), ch = [];
+  ch.push(new W.Paragraph({text:`${nameOf(pid)}　${D.cycle.title}`, heading:W.HeadingLevel.TITLE}));
+  ch.push(H("分數總覽（各面向平均）", W.HeadingLevel.HEADING_1));
+  ch.push(tableOf(["面向", "自評", "主管評", "差距"], sm.selfDown.map(([t, a, b]) => [t, f1(a), f1(b), a != null && b != null ? (a - b).toFixed(1) : "—"])));
+  if (g.up.length){ ch.push(H("同工評這位主管（平均）", W.HeadingLevel.HEADING_2)); ch.push(tableOf(["面向", "平均"], sm.up.map(([t, a]) => [t, f1(a)]))) }
+  if (g.self.length){ ch.push(H("一、自評", W.HeadingLevel.HEADING_1)); g.self.forEach(r => ch.push(...respParagraphs(r, ""))) }
+  if (g.down.length){ ch.push(H("二、主管評同工", W.HeadingLevel.HEADING_1)); g.down.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
+  if (g.up.length){ ch.push(H("三、同工評主管", W.HeadingLevel.HEADING_1)); g.up.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
+  return new W.Document({styles:{default:{document:{run:{font:"Microsoft JhengHei", size:22}}}}, sections:[{children: ch}]});
+}
+async function downloadDoc(doc, name){ saveBlob(await W.Packer.toBlob(doc), name) }
+function saveBlob(blob, name){ const a = el("a", {href:URL.createObjectURL(blob), download:name.replace(/[\\/:*?"<>|]/g, "_")}); document.body.append(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove() }, 1000) }
+
+/* ---------- 匯出 ---------- */
+function viewExport(){
+  const anonBox = el("label", {class:"row"}, el("input", {type:"checkbox", checked: anon ? true : null, onchange:ev=>{ anon = ev.target.checked }}), "匿名匯出（主管評、同工評的填寫人改成「主管 A」「同工 A」）");
+  return el("div", {},
+    el("div", {class:"card"}, el("h3", {text:"全部同工的 Word（壓縮檔）"}),
+      el("p", {class:"small muted", text:"每位同工一個 Word 檔：分數總覽＋自評＋主管評＋（主管才有）同工評主管。"}), anonBox,
+      el("button", {class:"btn primary", type:"button", onclick: async ev=>{
+        const b = ev.currentTarget; b.disabled = true; b.textContent = "產生中…";
+        const zip = new JSZip();
+        for (const p of D.people.filter(x => x.active)){ const g = received(p.id); if (!g.self.length && !g.down.length && !g.up.length) continue;
+          zip.file(`${p.name}_${CFG.cycle}年度評比.docx`, await W.Packer.toBlob(docForPerson(p.id))) }
+        saveBlob(await zip.generateAsync({type:"blob"}), `${CFG.cycle}年度評比_全部${anon ? "_匿名" : ""}.zip`);
+        b.disabled = false; b.textContent = "下載全部 Word";
+      }}, "下載全部 Word")),
+    el("div", {class:"card"}, el("h3", {text:"分數明細（Excel 可開的 CSV）"}),
+      el("p", {class:"small muted", text:"每一份表一列，包含每題分數，方便用 Excel 做統計。"}),
+      el("button", {class:"btn", type:"button", onclick: exportCSV}, "下載 CSV")));
+}
+function exportCSV(){
+  const rows = [["類型", "填寫人", "評估對象", "送出時間", "題號", "題目", "分數或內容"]];
+  const cnt = {};
+  D.resp.filter(r => r.locked).forEach(r => {
+    const f = FORMS[r.kind]; const k = r.kind + r.ratee_id; cnt[k] = (cnt[k] || 0);
+    const who = r.kind === "self" ? nameOf(r.rater_id) : anon ? `${r.kind === "up" ? "同工" : "主管"} ${String.fromCharCode(65 + cnt[k]++)}` : nameOf(r.rater_id);
+    f.sections.forEach((s, si) => {
+      s.items.forEach((t, i) => rows.push([KIND[r.kind], who, nameOf(r.ratee_id), fmt(r.submitted_at), `${si+1}-${i+1}`, t, r.answers[`r${si+1}_${i+1}`] ?? ""]));
+      (s.open || []).forEach((t, i) => rows.push([KIND[r.kind], who, nameOf(r.ratee_id), fmt(r.submitted_at), `${si+1}-開${i+1}`, t.split("\n")[0], r.answers[`o${si+1}_${i+1}`] || ""]));
+    });
+  });
+  const csv = "﻿" + rows.map(r => r.map(c => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\r\n");
+  saveBlob(new Blob([csv], {type:"text/csv"}), `${CFG.cycle}年度評比_分數明細${anon ? "_匿名" : ""}.csv`);
+}
+
+/* ---------- 名單設定 ---------- */
+function viewRoster(){
+  const c = D.cycle;
+  const dl = el("input", {type:"datetime-local", value: c ? new Date(new Date(c.deadline).getTime() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 16) : ""});
+  const open = el("input", {type:"checkbox", checked: c?.open ? true : null});
+  const newName = el("input", {type:"text", placeholder:"新同工姓名"});
+  const people = D.people;
+  const pairBox = (p, kind, label) => {
+    const list = D.pairs.filter(x => x.kind === kind && x.rater_id === p.id);
+    const add = el("select", {}, el("option", {value:"", text:"＋ 加入…"}), people.filter(x => x.active && x.id !== p.id && !list.some(l => l.ratee_id === x.id)).map(x => el("option", {value:String(x.id), text:x.name})));
+    add.onchange = async ()=>{ if (!add.value) return;
+      const {error} = await sb.from("sr_pairs").insert({cycle:CFG.cycle, kind, rater_id:p.id, ratee_id:+add.value});
+      if (error) return toast("新增失敗：" + error.message); await loadAll(); render(); };
+    return el("div", {class:"small"}, el("b", {text:label + "："}), list.map(x => el("span", {style:"margin-right:6px"}, nameOf(x.ratee_id),
+      el("button", {class:"btn link", type:"button", "aria-label":"移除", onclick: async ()=>{ if (!confirm(`移除「${p.name} ${label} ${nameOf(x.ratee_id)}」？`)) return;
+        const {error} = await sb.from("sr_pairs").delete().match({cycle:CFG.cycle, kind, rater_id:p.id, ratee_id:x.ratee_id}); if (error) return toast(error.message); await loadAll(); render(); }}, "×"))), add);
+  };
+  return el("div", {},
+    el("div", {class:"card"}, el("h3", {text:"評比設定"}),
+      el("div", {class:"row"}, el("label", {}, "截止時間 ", dl), el("label", {class:"row"}, open, "開放填寫"),
+        el("button", {class:"btn primary", type:"button", onclick: async ()=>{
+          const {error} = await sb.from("sr_cycles").update({deadline: new Date(dl.value).toISOString(), open: open.checked}).eq("id", CFG.cycle);
+          if (error) return toast("儲存失敗：" + error.message); await loadAll(); render(); toast("已儲存"); }}, "儲存"))),
+    el("div", {class:"card"}, el("h3", {text:"新增同工"}), el("div", {class:"row"}, el("div", {style:"flex:1"}, newName),
+      el("button", {class:"btn", type:"button", onclick: async ()=>{ const n = newName.value.trim(); if (!n) return;
+        const {error} = await sb.from("sr_people").insert({name:n, sort: Math.max(0, ...people.map(p => p.sort)) + 1}); if (error) return toast("新增失敗：" + error.message); await loadAll(); render(); }}, "新增"))),
+    el("div", {class:"card tw"}, el("h3", {text:"同工與評比對象"}),
+      el("p", {class:"small muted", text:"「評主管」是他要評的主管；「評同工」是他（身為主管）要評的同工。停用的同工不會出現在名單裡。"}),
+      el("table", {}, el("thead", {}, el("tr", {}, ["姓名", "要寫自評", "啟用", "評比對象"].map(h => el("th", {text:h})))),
+        el("tbody", {}, people.map(p => el("tr", {},
+          el("td", {text:p.name}),
+          el("td", {}, el("input", {type:"checkbox", checked: p.self_required ? true : null, onchange: async ev=>{ await sb.from("sr_people").update({self_required: ev.target.checked}).eq("id", p.id); await loadAll() }})),
+          el("td", {}, el("input", {type:"checkbox", checked: p.active ? true : null, onchange: async ev=>{ await sb.from("sr_people").update({active: ev.target.checked}).eq("id", p.id); await loadAll(); render() }})),
+          el("td", {}, pairBox(p, "up", "評主管"), pairBox(p, "down", "評同工"))))))));
+}
+
+/* ---------- 管理者 ---------- */
+function viewAdmins(){
+  const email = el("input", {type:"email", placeholder:"新管理者 Email"});
+  const pw = el("input", {type:"password", autocomplete:"new-password", minlength:"6", placeholder:"新密碼（至少 6 碼）"});
+  return el("div", {},
+    el("div", {class:"card"}, el("h3", {text:"管理者白名單"}),
+      el("p", {class:"small muted", text:"名單裡的 Email 登入後可以看到所有評比內容。交接時先加新的人，確認他能登入後再移除舊的。新管理者第一次登入請用「寄登入連結」，進來後再設定密碼。"}),
+      el("table", {}, el("tbody", {}, D.admins.map(a => el("tr", {}, el("td", {text:a.email}), el("td", {class:"muted small", text:a.note || ""}),
+        el("td", {}, el("button", {class:"btn link", type:"button", onclick: async ()=>{
+          if (D.admins.length <= 1) return toast("至少要保留一位管理者");
+          if (!confirm(`移除管理者 ${a.email}？`)) return;
+          const {error} = await sb.from("sr_admins").delete().eq("email", a.email); if (error) return toast(error.message); await loadAll(); render(); }}, "移除")))))),
+      el("div", {class:"row", style:"margin-top:10px"}, el("div", {style:"flex:1"}, email), el("button", {class:"btn", type:"button", onclick: async ()=>{
+        const e = email.value.trim().toLowerCase(); if (!e.includes("@")) return toast("請輸入 Email");
+        const {error} = await sb.from("sr_admins").insert({email:e}); if (error) return toast("新增失敗：" + error.message); await loadAll(); render(); toast("已加入"); }}, "加入"))),
+    el("div", {class:"card"}, el("h3", {text:"設定我的密碼"}), el("div", {class:"row"}, el("div", {style:"flex:1"}, pw),
+      el("button", {class:"btn", type:"button", onclick: async ()=>{ const {error} = await sb.auth.updateUser({password: pw.value}); toast(error ? "設定失敗：" + error.message : "密碼已設定"); pw.value = "" }}, "儲存密碼"))));
+}
+
+sb.auth.onAuthStateChange(ev => { if (ev === "SIGNED_IN" && !D.cycle) setTimeout(start, 0) });
+start();
