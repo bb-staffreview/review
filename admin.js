@@ -220,22 +220,33 @@ function viewPerson(){
   const act = D.people.filter(p => p.active);
   if (!sel) sel = act[0]?.id;
   const pick = el("select", {class:"big", onchange:ev=>{ sel = +ev.target.value; render() }}, act.map(p => el("option", {value:String(p.id), selected: p.id === sel ? true : null, text:p.name})));
-  const g = received(sel), sm = summaryRows(sel);
+  const g = received(sel), sm = summaryRows(sel), wr = written(sel);
   const anonBox = el("label", {class:"row small"}, el("input", {type:"checkbox", checked: anon ? true : null, onchange:ev=>{ anon = ev.target.checked; render() }}), "匿名顯示（隱藏填寫人姓名）");
   const out = el("div", {},
     el("div", {class:"card"}, el("div", {class:"row"}, el("div", {style:"flex:1;min-width:200px"}, pick), anonBox,
-      el("button", {class:"btn primary", type:"button", onclick:()=>downloadDoc(docForPerson(sel), `${nameOf(sel)}_${CFG.cycle}年度評比.docx`)}, "匯出這位同工的完整 Word")),
-      el("p", {class:"small muted", text:`收到：自評 ${g.self.length} 份、主管評 ${g.down.length} 份、同工評他（主管）${g.up.length} 份`})),
+      el("button", {class:"btn primary", type:"button", onclick:()=>downloadDoc(docForPerson(sel), `${nameOf(sel)}_${CFG.cycle}年度評比_被評報告.docx`)}, "匯出：他被評的報告"),
+      el("button", {class:"btn", type:"button", onclick:()=>downloadDoc(docForWriter(sel), `${nameOf(sel)}_${CFG.cycle}年度評比_他填寫的表.docx`)}, "匯出：他填寫的所有表")),
+      el("p", {class:"small muted", text:`他被評：自評 ${g.self.length} 份、主管評他 ${g.down.length} 份、同工評他（主管）${g.up.length} 份。他填寫：評主管 ${wr.up.length} 份、評同工 ${wr.down.length} 份。`})),
     el("div", {class:"card tw"}, el("h3", {text:"分數總覽（各面向平均）"}),
       el("table", {}, el("thead", {}, el("tr", {}, ["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"].map(h => el("th", {text:h})))),
         el("tbody", {}, sm.selfDown.map(([t, svs, b, a]) => el("tr", {}, el("td", {text:t}), (svs.length ? svs : [null]).map(v => el("td", {text:f1(v)})), el("td", {text:f1(b)}),
           el("td", {class: a != null && b != null && Math.abs(a - b) >= 1 ? "err" : "", text: a != null && b != null ? (a - b > 0 ? "+" : "") + (a - b).toFixed(1) : "—"}))))),
       el("p", {class:"small muted", text:"差距 = 自評（多份時取平均）− 主管評；相差 1 分以上標紅，可作為面談重點。"}),
       g.up.length ? el("div", {}, el("h3", {style:"margin-top:16px", text:"同工評這位主管"}), el("table", {}, el("tbody", {}, sm.up.map(([t, a]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)})))))) : null));
+  out.append(el("h3", {style:"margin-top:24px", text:`一、${nameOf(sel)} 被評的內容`}));
   g.self.forEach(r => out.append(respView(r, selfLabel(r))));
   g.down.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
   g.up.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
+  if (!g.self.length && !g.down.length && !g.up.length) out.append(el("p", {class:"muted", text:"還沒有資料。"}));
+  out.append(el("h3", {style:"margin-top:24px", text:`二、${nameOf(sel)} 填寫的評比（評主管、評同工）`}));
+  wr.up.forEach(r => out.append(respView(r, nameOf(r.rater_id))));
+  wr.down.forEach(r => out.append(respView(r, nameOf(r.rater_id))));
+  if (!wr.up.length && !wr.down.length) out.append(el("p", {class:"muted", text:"還沒有資料。"}));
   return out;
+}
+function written(pid){
+  const by = k => D.resp.filter(r => r.kind === k && r.rater_id === pid && r.locked);
+  return {up: by("up"), down: by("down")};
 }
 
 /* ---------- Word ---------- */
@@ -263,6 +274,15 @@ function respParagraphs(r, label){
 function cellT(t, bold){ return new W.TableCell({children:[new W.Paragraph({children:[new W.TextRun({text:t, bold})]})]}) }
 function tableOf(head, rows){ return new W.Table({width:{size:100, type:W.WidthType.PERCENTAGE}, rows:[new W.TableRow({children:head.map(h => cellT(h, true))}), ...rows.map(r => new W.TableRow({children:r.map(c => cellT(c))}))]}) }
 function docForResponse(r, label){ return new W.Document({styles:{default:{document:{run:{font:"Microsoft JhengHei", size:22}}}}, sections:[{children: respParagraphs(r, label)}]}) }
+function docForWriter(pid){
+  const g = received(pid), wr = written(pid), ch = [];
+  ch.push(new W.Paragraph({text:`${nameOf(pid)} 填寫的評比表　${D.cycle.title}`, heading:W.HeadingLevel.TITLE}));
+  if (g.self.length){ ch.push(H("一、自評", W.HeadingLevel.HEADING_1)); g.self.forEach(r => ch.push(...respParagraphs(r, ""))) }
+  if (wr.up.length){ ch.push(H("二、評主管（同工向上評比）", W.HeadingLevel.HEADING_1)); wr.up.forEach(r => ch.push(...respParagraphs(r, nameOf(r.rater_id)))) }
+  if (wr.down.length){ ch.push(H("三、評同工（主管向下評比）", W.HeadingLevel.HEADING_1)); wr.down.forEach(r => ch.push(...respParagraphs(r, nameOf(r.rater_id)))) }
+  if (ch.length === 1) ch.push(P("還沒有送出任何表。"));
+  return new W.Document({styles:{default:{document:{run:{font:"Microsoft JhengHei", size:22}}}}, sections:[{children: ch}]});
+}
 function docForPerson(pid){
   const g = received(pid), sm = summaryRows(pid), ch = [];
   ch.push(new W.Paragraph({text:`${nameOf(pid)}　${D.cycle.title}`, heading:W.HeadingLevel.TITLE}));
@@ -282,15 +302,24 @@ function viewExport(){
   const anonBox = el("label", {class:"row"}, el("input", {type:"checkbox", checked: anon ? true : null, onchange:ev=>{ anon = ev.target.checked }}), "匿名匯出（主管評、同工評的填寫人改成「主管 A」「同工 A」）");
   return el("div", {},
     el("div", {class:"card"}, el("h3", {text:"全部同工的 Word（壓縮檔）"}),
-      el("p", {class:"small muted", text:"每位同工一個 Word 檔：分數總覽＋自評＋主管評＋（主管才有）同工評主管。"}), anonBox,
+      el("p", {class:"small muted", text:"「被評報告」：每位同工一個檔，含分數總覽＋自評＋主管評他＋（主管才有）同工評他。"}), anonBox,
       el("button", {class:"btn primary", type:"button", onclick: async ev=>{
         const b = ev.currentTarget; b.disabled = true; b.textContent = "產生中…";
         const zip = new JSZip();
         for (const p of D.people.filter(x => x.active)){ const g = received(p.id); if (!g.self.length && !g.down.length && !g.up.length) continue;
-          zip.file(`${p.name}_${CFG.cycle}年度評比.docx`, await W.Packer.toBlob(docForPerson(p.id))) }
-        saveBlob(await zip.generateAsync({type:"blob"}), `${CFG.cycle}年度評比_全部${anon ? "_匿名" : ""}.zip`);
-        b.disabled = false; b.textContent = "下載全部 Word";
-      }}, "下載全部 Word")),
+          zip.file(`${p.name}_${CFG.cycle}年度評比_被評報告.docx`, await W.Packer.toBlob(docForPerson(p.id))) }
+        saveBlob(await zip.generateAsync({type:"blob"}), `${CFG.cycle}年度評比_全部被評報告${anon ? "_匿名" : ""}.zip`);
+        b.disabled = false; b.textContent = "下載全部被評報告";
+      }}, "下載全部被評報告"),
+      el("p", {class:"small muted", style:"margin-top:14px", text:"「填寫的表」：每位同工一個檔，含他寫的自評、評主管、評同工（就像原本每人交回來的 Word 表）。"}),
+      el("button", {class:"btn", type:"button", onclick: async ev=>{
+        const b = ev.currentTarget; b.disabled = true; b.textContent = "產生中…";
+        const zip = new JSZip();
+        for (const p of D.people.filter(x => x.active)){ const g = received(p.id), wr = written(p.id); if (!g.self.length && !wr.up.length && !wr.down.length) continue;
+          zip.file(`${p.name}_${CFG.cycle}年度評比_填寫的表.docx`, await W.Packer.toBlob(docForWriter(p.id))) }
+        saveBlob(await zip.generateAsync({type:"blob"}), `${CFG.cycle}年度評比_全部填寫的表.zip`);
+        b.disabled = false; b.textContent = "下載全部填寫的表";
+      }}, "下載全部填寫的表")),
     el("div", {class:"card"}, el("h3", {text:"分數明細（Excel 可開的 CSV）"}),
       el("p", {class:"small muted", text:"每一份表一列，包含每題分數，方便用 Excel 做統計。"}),
       el("button", {class:"btn", type:"button", onclick: exportCSV}, "下載 CSV")));
