@@ -132,9 +132,12 @@ function tasksOf(pid){
   const p = D.people.find(x => x.id === pid), t = [];
   if (p?.self_required) t.push({kind:"self", rater:pid, ratee:pid});
   D.pairs.filter(x => x.rater_id === pid).forEach(x => t.push({kind:x.kind, rater:pid, ratee:x.ratee_id}));
-  return t.map(x => ({...x, r: respOf(x.kind, x.rater, x.ratee)}));
+  return t.map(x => ({...x, r: x.kind === "self" ? (D.resp.find(r => r.kind === "self" && r.rater_id === pid && r.locked) || null) : respOf(x.kind, x.rater, x.ratee)}));
 }
 const doneR = r => r && r.locked;
+const selfCount = pid => D.resp.filter(r => r.kind === "self" && r.rater_id === pid && r.locked).length;
+const selfLabel = r => "自評" + (r.meta?.dept ? `（${r.meta.dept}）` : (r.slot || 1) > 1 ? `（第 ${r.slot} 份）` : "");
+const metaLabel = m => m.label.split("（")[0];
 
 /* ---------- 主畫面 ---------- */
 function render(){
@@ -154,7 +157,7 @@ function viewProgress(){
   const rows = act.map(p => {
     const t = tasksOf(p.id); all += t.length; const d = t.filter(x => doneR(x.r)).length; done += d;
     const cell = kind => { const k = t.filter(x => x.kind === kind); if (!k.length) return el("td", {class:"no", text:"—"});
-      const dd = k.filter(x => doneR(x.r)).length; return el("td", {class: dd === k.length ? "ok" : "", text: kind === "self" ? (dd ? "✓" : "未交") : `${dd}/${k.length}`}) };
+      const dd = k.filter(x => doneR(x.r)).length; return el("td", {class: dd === k.length ? "ok" : "", text: kind === "self" ? (dd ? "✓" + (selfCount(p.id) > 1 ? ` ×${selfCount(p.id)}` : "") : "未交") : `${dd}/${k.length}`}) };
     return {p, d, n:t.length, tr: el("tr", {}, el("td", {}, el("button", {class:"btn link", type:"button", onclick:()=>{ sel = p.id; tab = "person"; render() }}, p.name)),
       cell("self"), cell("up"), cell("down"), el("td", {class: d === t.length ? "ok" : "", text: d === t.length ? "全部完成" : `${d}/${t.length}`}))};
   });
@@ -176,16 +179,16 @@ function sectionScores(kind, answers){
 }
 function received(pid){
   return {
-    self: D.resp.filter(r => r.kind === "self" && r.rater_id === pid && r.locked),
+    self: D.resp.filter(r => r.kind === "self" && r.rater_id === pid && r.locked).sort((a, b) => (a.slot || 1) - (b.slot || 1)),
     down: D.resp.filter(r => r.kind === "down" && r.ratee_id === pid && r.locked),
     up: D.resp.filter(r => r.kind === "up" && r.ratee_id === pid && r.locked)};
 }
 function summaryRows(pid){
-  const g = received(pid), out = {selfDown:[], up:[]};
+  const g = received(pid), out = {selfDown:[], up:[], selfLabels: g.self.map(selfLabel)};
   FORMS.self.sections.forEach((s, si) => { if (!s.items.length) return;
-    const sv = g.self[0] ? sectionScores("self", g.self[0].answers)[si] : null;
+    const svs = g.self.map(r => sectionScores("self", r.answers)[si]);
     const dv = avg(g.down.map(r => sectionScores("down", r.answers)[si]));
-    out.selfDown.push([s.title, sv, dv]); });
+    out.selfDown.push([s.title, svs, dv, avg(svs)]); });
   FORMS.up.sections.forEach((s, si) => { if (!s.items.length) return;
     out.up.push([s.title, avg(g.up.map(r => sectionScores("up", r.answers)[si]))]); });
   return out;
@@ -194,9 +197,9 @@ function raterLabel(r, i){ return r.kind === "self" ? nameOf(r.rater_id) : anon 
 function respView(r, label){
   const f = FORMS[r.kind];
   const box = el("div", {class:"card"}, el("div", {class:"row"},
-    el("h3", {style:"flex:1;margin:0", text:`${KIND[r.kind]}｜填寫人：${label}${r.kind !== "self" ? "　評估對象：" + nameOf(r.ratee_id) : ""}`}),
+    el("h3", {style:"flex:1;margin:0", text: r.kind === "self" ? `${label}｜${nameOf(r.rater_id)}` : `${KIND[r.kind]}｜填寫人：${label}　評估對象：${nameOf(r.ratee_id)}`}),
     el("span", {class:"small muted", text:"送出 " + fmt(r.submitted_at)}),
-    el("button", {class:"btn", type:"button", onclick:()=>downloadDoc(docForResponse(r, label), `${nameOf(r.ratee_id)}_${KIND[r.kind]}_${label}.docx`)}, "匯出 Word"),
+    el("button", {class:"btn", type:"button", onclick:()=>downloadDoc(docForResponse(r, label), `${nameOf(r.ratee_id)}_${r.kind === "self" ? label : KIND[r.kind] + "_" + label}.docx`)}, "匯出 Word"),
     el("button", {class:"btn", type:"button", onclick: async ()=>{
       if (!confirm(`解鎖後，${nameOf(r.rater_id)} 可以重新填寫並送出這份表（舊內容會被新內容取代）。確定？`)) return;
       const {error} = await sb.from("sr_responses").update({locked:false}).eq("id", r.id);
@@ -205,7 +208,7 @@ function respView(r, label){
       if (!confirm(`永久刪除 ${nameOf(r.rater_id)} 的這份「${KIND[r.kind]}」？刪除後無法復原，他需要重新填寫。`)) return;
       const {error} = await sb.from("sr_responses").delete().eq("id", r.id);
       if (error) return toast("刪除失敗：" + error.message); D.resp = D.resp.filter(x => x !== r); render(); toast("已刪除"); }}, "刪除")));
-  Object.entries(r.meta || {}).forEach(([k, v]) => { const m = f.meta.find(x => x.k === k); if (m && v) box.append(el("p", {class:"small", text:`${m.label}：${v}`})) });
+  Object.entries(r.meta || {}).forEach(([k, v]) => { const m = f.meta.find(x => x.k === k); if (m && v) box.append(el("p", {class:"small", text:`${metaLabel(m)}：${v}`})) });
   f.sections.forEach((s, si) => {
     box.append(el("h4", {text:s.title}));
     s.items.forEach((t, i) => box.append(el("div", {class:"small"}, el("span", {class:"score", text:String(r.answers[`r${si+1}_${i+1}`] ?? "—")}), ` ${i+1}. ${t}`)));
@@ -224,12 +227,12 @@ function viewPerson(){
       el("button", {class:"btn primary", type:"button", onclick:()=>downloadDoc(docForPerson(sel), `${nameOf(sel)}_${CFG.cycle}年度評比.docx`)}, "匯出這位同工的完整 Word")),
       el("p", {class:"small muted", text:`收到：自評 ${g.self.length} 份、主管評 ${g.down.length} 份、同工評他（主管）${g.up.length} 份`})),
     el("div", {class:"card tw"}, el("h3", {text:"分數總覽（各面向平均）"}),
-      el("table", {}, el("thead", {}, el("tr", {}, ["面向", "自評", "主管評", "差距"].map(h => el("th", {text:h})))),
-        el("tbody", {}, sm.selfDown.map(([t, a, b]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)}), el("td", {text:f1(b)}),
+      el("table", {}, el("thead", {}, el("tr", {}, ["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"].map(h => el("th", {text:h})))),
+        el("tbody", {}, sm.selfDown.map(([t, svs, b, a]) => el("tr", {}, el("td", {text:t}), (svs.length ? svs : [null]).map(v => el("td", {text:f1(v)})), el("td", {text:f1(b)}),
           el("td", {class: a != null && b != null && Math.abs(a - b) >= 1 ? "err" : "", text: a != null && b != null ? (a - b > 0 ? "+" : "") + (a - b).toFixed(1) : "—"}))))),
-      el("p", {class:"small muted", text:"差距 = 自評 − 主管評；相差 1 分以上標紅，可作為面談重點。"}),
+      el("p", {class:"small muted", text:"差距 = 自評（多份時取平均）− 主管評；相差 1 分以上標紅，可作為面談重點。"}),
       g.up.length ? el("div", {}, el("h3", {style:"margin-top:16px", text:"同工評這位主管"}), el("table", {}, el("tbody", {}, sm.up.map(([t, a]) => el("tr", {}, el("td", {text:t}), el("td", {text:f1(a)})))))) : null));
-  g.self.forEach(r => out.append(respView(r, raterLabel(r, 0))));
+  g.self.forEach(r => out.append(respView(r, selfLabel(r))));
   g.down.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
   g.up.forEach((r, i) => out.append(respView(r, raterLabel(r, i))));
   return out;
@@ -241,11 +244,11 @@ const P = (text, o = {}) => new W.Paragraph({spacing:{after:80}, ...o, children:
 const H = (text, level) => new W.Paragraph({text, heading: level, spacing:{before:200, after:100}});
 function respParagraphs(r, label){
   const f = FORMS[r.kind], ps = [];
-  ps.push(H(f.title + (label ? `（填寫人：${label}）` : ""), W.HeadingLevel.HEADING_2));
+  ps.push(H(r.kind === "self" ? f.title + (r.meta?.dept ? `（${r.meta.dept}）` : "") : f.title + (label ? `（填寫人：${label}）` : ""), W.HeadingLevel.HEADING_2));
   if (r.kind === "self") ps.push(P(`姓名：${nameOf(r.rater_id)}`));
   if (r.kind === "down") ps.push(P(`主管姓名：${label}　評估對象：${nameOf(r.ratee_id)}`));
   if (r.kind === "up") ps.push(P(`評估的主管：${nameOf(r.ratee_id)}`));
-  f.meta.forEach(m => ps.push(P(`${m.label}：${r.meta?.[m.k] || ""}`)));
+  f.meta.forEach(m => ps.push(P(`${metaLabel(m)}：${r.meta?.[m.k] || ""}`)));
   ps.push(P(`送出時間：${fmt(r.submitted_at)}　評分：1 幾乎沒有做到／2 較少做到／3 基本做到／4 大多能做到／5 持續且明確做到${f.na ? "／N/A 不適用" : ""}`, {run:{size:18, color:"666666"}}));
   f.sections.forEach((s, si) => {
     ps.push(H(s.title, W.HeadingLevel.HEADING_3));
@@ -264,9 +267,9 @@ function docForPerson(pid){
   const g = received(pid), sm = summaryRows(pid), ch = [];
   ch.push(new W.Paragraph({text:`${nameOf(pid)}　${D.cycle.title}`, heading:W.HeadingLevel.TITLE}));
   ch.push(H("分數總覽（各面向平均）", W.HeadingLevel.HEADING_1));
-  ch.push(tableOf(["面向", "自評", "主管評", "差距"], sm.selfDown.map(([t, a, b]) => [t, f1(a), f1(b), a != null && b != null ? (a - b).toFixed(1) : "—"])));
+  ch.push(tableOf(["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"], sm.selfDown.map(([t, svs, b, a]) => [t, ...(svs.length ? svs : [null]).map(f1), f1(b), a != null && b != null ? (a - b).toFixed(1) : "—"])));
   if (g.up.length){ ch.push(H("同工評這位主管（平均）", W.HeadingLevel.HEADING_2)); ch.push(tableOf(["面向", "平均"], sm.up.map(([t, a]) => [t, f1(a)]))) }
-  if (g.self.length){ ch.push(H("一、自評", W.HeadingLevel.HEADING_1)); g.self.forEach(r => ch.push(...respParagraphs(r, ""))) }
+  if (g.self.length){ ch.push(H("一、自評", W.HeadingLevel.HEADING_1)); g.self.forEach(r => ch.push(...respParagraphs(r, g.self.length > 1 ? selfLabel(r) : ""))) }
   if (g.down.length){ ch.push(H("二、主管評同工", W.HeadingLevel.HEADING_1)); g.down.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
   if (g.up.length){ ch.push(H("三、同工評主管", W.HeadingLevel.HEADING_1)); g.up.forEach((r, i) => ch.push(...respParagraphs(r, raterLabel(r, i)))) }
   return new W.Document({styles:{default:{document:{run:{font:"Microsoft JhengHei", size:22}}}}, sections:[{children: ch}]});
@@ -297,7 +300,7 @@ function exportCSV(){
   const cnt = {};
   D.resp.filter(r => r.locked).forEach(r => {
     const f = FORMS[r.kind]; const k = r.kind + r.ratee_id; cnt[k] = (cnt[k] || 0);
-    const who = r.kind === "self" ? nameOf(r.rater_id) : anon ? `${r.kind === "up" ? "同工" : "主管"} ${String.fromCharCode(65 + cnt[k]++)}` : nameOf(r.rater_id);
+    const who = r.kind === "self" ? nameOf(r.rater_id) + (r.meta?.dept ? `（${r.meta.dept}）` : "") : anon ? `${r.kind === "up" ? "同工" : "主管"} ${String.fromCharCode(65 + cnt[k]++)}` : nameOf(r.rater_id);
     f.sections.forEach((s, si) => {
       s.items.forEach((t, i) => rows.push([KIND[r.kind], who, nameOf(r.ratee_id), fmt(r.submitted_at), `${si+1}-${i+1}`, t, r.answers[`r${si+1}_${i+1}`] ?? ""]));
       (s.open || []).forEach((t, i) => rows.push([KIND[r.kind], who, nameOf(r.ratee_id), fmt(r.submitted_at), `${si+1}-開${i+1}`, t.split("\n")[0], r.answers[`o${si+1}_${i+1}`] || ""]));

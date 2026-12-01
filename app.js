@@ -24,9 +24,12 @@ const store = {
   set(k, v){ try { localStorage.setItem(k, v) } catch(e){} },
   del(k){ try { localStorage.removeItem(k) } catch(e){} }
 };
-const draftKey = (kind, ratee) => `sr:${CFG.cycle}:${kind}:${me}:${ratee}`;
+const draftKey = (kind, ratee, slot = 1) => `sr:${CFG.cycle}:${kind}:${me}:${ratee}` + (slot > 1 ? `:s${slot}` : "");
 const nameOf = id => S.people.find(p => p.id === id)?.name || "?";
-const isDone = (kind, rater, ratee) => S.done.some(d => d[0] === kind && d[1] === rater && d[2] === ratee);
+const isDone = (kind, rater, ratee, slot) => S.done.some(d => d[0] === kind && d[1] === rater && d[2] === ratee && (slot == null || (d[3] || 1) === slot));
+const MAX_SELF = 5;
+const selfSlots = () => { const s = new Set([1]); S.done.forEach(d => { if (d[0] === "self" && d[1] === me) s.add(d[3] || 1) });
+  for (let i = 2; i <= MAX_SELF; i++) if (store.get(draftKey("self", me, i))) s.add(i); return [...s].sort((a, b) => a - b) };
 const fmtDeadline = () => { const d = new Date(S.cycle.deadline); return `${d.getMonth()+1}/${d.getDate()}（${"日一二三四五六"[d.getDay()]}）${String(d.getHours()).padStart(2,"0")}:${String(d.getMinutes()).padStart(2,"0")}` };
 const closed = () => !S.cycle.open || new Date() > new Date(S.cycle.deadline);
 
@@ -74,13 +77,23 @@ function viewTasks(){
   for (const [k, label] of groups){
     const ts = tasks.filter(t => t.kind === k); if (!ts.length) continue;
     box.append(el("h3", {style:"margin-top:18px", text:label}));
+    const row = (t, slot) => {
+      const done = isDone(t.kind, me, t.ratee, slot), draftRaw = !done && store.get(draftKey(t.kind, t.ratee, slot));
+      let dmeta = {}; try { dmeta = JSON.parse(draftRaw || "{}").meta || {} } catch(e){}
+      const title = t.kind === "self" ? (slot > 1 ? `同工自評表（第 ${slot} 份）` : "同工自評表") + (dmeta.dept ? `：${dmeta.dept}` : "")
+        : t.kind === "up" ? `評主管：${nameOf(t.ratee)}` : `評同工：${nameOf(t.ratee)}`;
+      return el("button", {class:"task" + (done ? " locked" : ""), type:"button", disabled: done || closed() ? true : null,
+        onclick:()=> go(`#/form/${t.kind}/${t.ratee}` + (slot > 1 ? `/${slot}` : ""))},
+        el("span", {class:"t"}, el("b", {text:title}), el("small", {text: done ? "已送出，內容只有執行牧師看得到" : draftRaw ? "有草稿，點進去繼續填" : t.kind === "self" ? "每個人都要寫" : FORMS[t.kind].title})),
+        el("span", {class:"badge " + (done ? "done" : draftRaw ? "draft" : "todo"), text: done ? "✓ 已送出" : draftRaw ? "填寫中" : "未填"}));
+    };
     ts.forEach(t => {
-      const done = isDone(t.kind, me, t.ratee), draft = !done && store.get(draftKey(t.kind, t.ratee));
-      const title = t.kind === "self" ? "同工自評表" : t.kind === "up" ? `評主管：${nameOf(t.ratee)}` : `評同工：${nameOf(t.ratee)}`;
-      box.append(el("button", {class:"task" + (done ? " locked" : ""), type:"button", disabled: done || closed() ? true : null,
-        onclick:()=> go(`#/form/${t.kind}/${t.ratee}`)},
-        el("span", {class:"t"}, el("b", {text:title}), el("small", {text: done ? "已送出，內容只有執行牧師看得到" : draft ? "有草稿，點進去繼續填" : t.kind === "self" ? "每個人都要寫" : FORMS[t.kind].title})),
-        el("span", {class:"badge " + (done ? "done" : draft ? "draft" : "todo"), text: done ? "✓ 已送出" : draft ? "填寫中" : "未填"})));
+      if (t.kind !== "self") return box.append(row(t, 1));
+      const slots = selfSlots(); slots.forEach(sl => box.append(row(t, sl)));
+      const next = Math.max(...slots) + 1;
+      if (next <= MAX_SELF && !closed()) box.append(el("p", {class:"small muted", style:"margin:4px 0 0"},
+        "同時在部門和牧區服事？可以依不同身份各填一份。 ",
+        el("button", {class:"btn link", type:"button", onclick:()=>go(`#/form/self/${me}/${next}`)}, "＋ 再填一份自評")));
     });
   }
   app.replaceChildren(
@@ -95,22 +108,24 @@ function viewTasks(){
 }
 
 /* ---------- 畫面三：填表 ---------- */
-function viewForm(kind, ratee){
+function viewForm(kind, ratee, slot = 1){
   const f = FORMS[kind];
+  if (!(slot >= 1 && slot <= (f?.multi ? MAX_SELF : 1))) { go("#/tasks"); return }
   if (!f || (kind !== "self" && !S.pairs.some(x => x[0] === kind && x[1] === me && x[2] === ratee)) || (kind === "self" && ratee !== me)) { go("#/tasks"); return }
-  if (isDone(kind, me, ratee) || closed()) { go("#/tasks"); return }
-  let data; try { data = JSON.parse(store.get(draftKey(kind, ratee)) || "null") } catch(e){}
+  if (isDone(kind, me, ratee, slot) || closed()) { go("#/tasks"); return }
+  let data; try { data = JSON.parse(store.get(draftKey(kind, ratee, slot)) || "null") } catch(e){}
   data ||= {meta:{}, answers:{}};
-  F = {kind, ratee, data};
+  F = {kind, ratee, slot, data};
   const keys = formKeys(kind);
   const saveNote = el("span", {class:"saved"});
   let tSave;
-  const save = () => { clearTimeout(tSave); tSave = setTimeout(()=>{ if (F && F.data === data) store.set(draftKey(kind, ratee), JSON.stringify(data)); saveNote.textContent = "已自動存草稿"; }, 400); updateProg(); };
+  const save = () => { clearTimeout(tSave); tSave = setTimeout(()=>{ if (F && F.data === data) store.set(draftKey(kind, ratee, slot), JSON.stringify(data)); saveNote.textContent = "已自動存草稿"; }, 400); updateProg(); };
 
   const head = el("div", {class:"card"},
     el("h2", {text:f.title}),
     el("p", {class:"muted", style:"white-space:pre-line", text:f.intro}),
-    kind === "self" ? el("p", {}, "姓名：", el("b", {text:nameOf(me)})) : null,
+    kind === "self" ? el("p", {}, "姓名：", el("b", {text:nameOf(me)}), slot > 1 ? `　（第 ${slot} 份自評）` : "") : null,
+    f.multi ? el("p", {class:"notice", text:"如果你同時在部門和牧區服事，請一個身份填一份。這份填完後，回到「我的表單」按「＋ 再填一份自評」填另一個身份。"}) : null,
     kind === "down" ? el("p", {}, "主管：", el("b", {text:nameOf(me)}), "　評估對象：", el("b", {text:nameOf(ratee)})) : null,
     kind === "up" ? el("p", {}, "評估的主管：", el("b", {text:nameOf(ratee)})) : null,
     f.meta.map(m => {
@@ -118,8 +133,9 @@ function viewForm(kind, ratee){
         el("div", {class:"choices"}, m.options.map(o => { const id = `m-${m.k}-${o}`;
           const r = el("input", {type:"radio", name:"m-"+m.k, id, value:o, checked: data.meta[m.k] === o ? true : null, onchange:()=>{ data.meta[m.k] = o; save() }});
           return el("label", {for:id}, r, o) })));
-      const inp = el("input", {type:"text", value:data.meta[m.k] || "", oninput:ev=>{ data.meta[m.k] = ev.target.value; save() }});
-      return el("label", {class:"field"}, el("span", {text:m.label}), inp);
+      const inp = el("input", {type:"text", value:data.meta[m.k] || "", placeholder:m.placeholder || null, oninput:ev=>{ data.meta[m.k] = ev.target.value; save() }});
+      const chips = (m.suggest || []).map(o => el("button", {type:"button", class:"btn", style:"min-height:34px;padding:4px 12px", onclick:()=>{ inp.value = o; data.meta[m.k] = o; save() }}, o));
+      return el("div", {class:"field"}, el("label", {}, el("span", {text:m.label}), inp), chips.length ? el("div", {class:"choices", style:"margin-top:6px"}, chips) : null);
     }),
     el("div", {class:"legend", style:"margin-top:10px"}, SCALE.map(([n, t]) => [el("b", {text:n + " 分"}), el("span", {text:t})]).flat(),
       f.na ? [el("b", {text:"N/A"}), el("span", {text:f.naText})] : []),
@@ -163,7 +179,7 @@ function viewForm(kind, ratee){
 }
 
 async function submit(){
-  const {kind, ratee, data} = F, f = FORMS[kind], keys = formKeys(kind);
+  const {kind, ratee, slot, data} = F, f = FORMS[kind], keys = formKeys(kind);
   const missR = keys.r.filter(k => data.answers[k] == null);
   const missMeta = f.meta.filter(m => !(data.meta[m.k] || "").trim());
   if (missR.length || missMeta.length){
@@ -178,14 +194,16 @@ async function submit(){
   if (missO.length && !confirm(`還有 ${missO.length} 題文字題沒有寫。\n文字回饋對成長很有幫助，確定就這樣送出嗎？`)) {
     $("#q-" + missO[0])?.scrollIntoView({behavior:"smooth", block:"center"}); return;
   }
-  if (!confirm(`確定送出「${f.title}${kind === "self" ? "" : "：" + nameOf(ratee)}」嗎？\n送出後就不能再修改，也不會再顯示內容。`)) return;
+  if (!confirm(`確定送出「${f.title}${kind === "self" ? (data.meta.dept ? "（" + data.meta.dept + "）" : "") : "：" + nameOf(ratee)}」嗎？\n送出後就不能再修改，也不會再顯示內容。`)) return;
   const btn = $("#submit"); btn.disabled = true; btn.textContent = "送出中…";
   const answers = {}; [...keys.r, ...keys.o].forEach(k => { if (data.answers[k] != null) answers[k] = data.answers[k] });
-  const {error} = await sb.rpc("sr_submit", {p_cycle: CFG.cycle, p_kind: kind, p_rater: me, p_ratee: ratee, p_meta: data.meta, p_answers: answers});
+  const args = {p_cycle: CFG.cycle, p_kind: kind, p_rater: me, p_ratee: ratee, p_meta: data.meta, p_answers: answers};
+  if (slot > 1) args.p_slot = slot;
+  const {error} = await sb.rpc("sr_submit", args);
   btn.disabled = false; btn.textContent = "送出";
   if (error){ alert("送出失敗：" + (error.message || "請稍後再試") + "\n你的內容還保留在這台裝置上。"); return }
-  store.del(draftKey(kind, ratee));
-  S.done.push([kind, me, ratee]); F = null; $("#dock").hidden = true;
+  store.del(draftKey(kind, ratee, slot));
+  S.done.push([kind, me, ratee, slot]); F = null; $("#dock").hidden = true;
   app.replaceChildren(el("div", {class:"card center"}, el("div", {class:"big-ok", text:"✓"}), el("h2", {text:"已送出，謝謝你！"}),
     el("p", {class:"muted", text:"內容只有執行牧師看得到。"}),
     el("button", {class:"btn primary", type:"button", onclick:()=>go("#/tasks")}, "回到我的表單")));
@@ -197,11 +215,11 @@ function go(h){ if (location.hash === h) route(); else location.hash = h }
 function route(){
   const p = location.hash.replace(/^#\/?/, "").split("/");
   if (!me || !S.people.some(x => x.id === me)) { me = null; return viewWho() }
-  if (p[0] === "form") return viewForm(p[1], +p[2]);
+  if (p[0] === "form") return viewForm(p[1], +p[2], +(p[3] || 1));
   return viewTasks();
 }
 window.addEventListener("hashchange", () => {
-  if (F && !location.hash.startsWith(`#/form/${F.kind}/${F.ratee}`)) F = null;
+  if (F && location.hash !== `#/form/${F.kind}/${F.ratee}` + (F.slot > 1 ? `/${F.slot}` : "")) F = null;
   route();
 });
 (async () => {

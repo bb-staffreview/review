@@ -12,9 +12,10 @@ const FORMS = {
     intro: "請依照自己過去一年的實際表現進行評估。",
     na: true, naText: "不適用或沒有足夠經驗判斷",
     meta: [
-      {k: "dept", label: "部門", type: "text"},
-      {k: "role", label: "職稱", type: "choice", options: ["傳道人（主管）", "幹事"]}
+      {k: "dept", label: "部門／牧區（這份自評是以哪個身份填寫）", type: "text", placeholder: "例如：學生部、福 30 牧區"},
+      {k: "role", label: "職稱", type: "text", suggest: ["傳道人（主管）", "幹事"], placeholder: "可點選或自行輸入"}
     ],
+    multi: true,   // 可依不同身份（部門、牧區）填多份
     sections: [
       {title: "一、對齊 Alignment", items: [
         "我認同並支持教會的異象與使命，並能在實際工作與服事中具體回應。",
