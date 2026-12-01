@@ -276,6 +276,9 @@ function viewPerson(){
     el("div", {class:"card"}, el("div", {class:"row"}, el("div", {style:"flex:1;min-width:200px"}, pick), anonBox,
       el("button", {class:"btn primary", type:"button", onclick:()=>downloadDoc(docForPerson(sel), `${nameOf(sel)}_${CFG.cycle}年度評比_被評報告.docx`)}, "匯出：他被評的報告"),
       el("button", {class:"btn", type:"button", onclick:()=>downloadDoc(docForWriter(sel), `${nameOf(sel)}_${CFG.cycle}年度評比_他填寫的表.docx`)}, "匯出：他填寫的所有表")),
+      el("div", {class:"row", style:"margin-top:8px"}, el("span", {class:"small muted", text:"PDF（排版固定、含雷達圖）："}),
+        el("button", {class:"btn", type:"button", onclick:()=>openPDF(`${nameOf(sel)}_被評報告`, [personHTML(sel)])}, "PDF：他被評的報告"),
+        el("button", {class:"btn", type:"button", onclick:()=>openPDF(`${nameOf(sel)}_填寫的表`, [writerHTML(sel)])}, "PDF：他填寫的所有表")),
       el("p", {class:"small muted", text:`他被評：自評 ${g.self.length} 份、主管評他 ${g.down.length} 份、同工評他（主管）${g.up.length} 份。他填寫：評主管 ${wr.up.length} 份、評同工 ${wr.down.length} 份。`})),
     el("div", {class:"card tw"}, el("h3", {text:"分數總覽（各面向平均）"}),
       el("table", {}, el("thead", {}, el("tr", {}, ["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"].map(h => el("th", {text:h})))),
@@ -350,6 +353,76 @@ function docForPerson(pid){
 async function downloadDoc(doc, name){ saveBlob(await W.Packer.toBlob(doc), name) }
 function saveBlob(blob, name){ const a = el("a", {href:URL.createObjectURL(blob), download:name.replace(/[\\/:*?"<>|]/g, "_")}); document.body.append(a); a.click(); setTimeout(()=>{ URL.revokeObjectURL(a.href); a.remove() }, 1000) }
 
+
+/* ---------- PDF（用瀏覽器的列印 → 儲存為 PDF，中文與排版最穩定） ---------- */
+const esc = t => String(t ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[ch]));
+function respHTML(r, label){
+  const f = FORMS[r.kind]; let h = "";
+  h += `<h2>${esc(r.kind === "self" ? f.title + (r.meta?.dept ? `（${r.meta.dept}）` : "") : f.title + (label ? `（填寫人：${label}）` : ""))}</h2>`;
+  const info = [];
+  if (r.kind === "self") info.push(`姓名：${nameOf(r.rater_id)}`);
+  if (r.kind === "down") info.push(`主管姓名：${label}`, `評估對象：${nameOf(r.ratee_id)}`);
+  if (r.kind === "up") info.push(`評估的主管：${nameOf(r.ratee_id)}`);
+  f.meta.forEach(m => info.push(`${metaLabel(m)}：${r.meta?.[m.k] || ""}`));
+  info.push(`送出時間：${fmt(r.submitted_at)}`);
+  h += `<p class="info">${info.map(esc).join("　｜　")}</p>`;
+  h += `<p class="legend">評分：1 幾乎沒有做到／2 較少做到／3 基本做到／4 大多能做到／5 持續且明確做到${f.na ? "／N/A 不適用" : ""}</p>`;
+  f.sections.forEach((s, si) => {
+    h += `<h3>${esc(s.title)}</h3>`;
+    s.items.forEach((t, i) => { h += `<div class="it"><span class="sc">${esc(r.answers[`r${si+1}_${i+1}`] ?? "—")}</span><span>${i+1}. ${esc(t)}</span></div>` });
+    (s.open || []).forEach((t, i) => { h += `<div class="oq"><div class="ot">${esc((s.items.length ? (s.open.length > 1 ? `開放題 ${i+1}：` : "開放題：") : `${i+1}. `) + t.split("\n")[0])}</div><div class="oa">${esc(r.answers[`o${si+1}_${i+1}`] || "（未填）")}</div></div>` });
+  });
+  return `<section class="resp">${h}</section>`;
+}
+function personHTML(pid){
+  const g = received(pid), sm = summaryRows(pid); let h = `<h1>${esc(nameOf(pid))}　${esc(D.cycle.title)}</h1><p class="sub">被評報告${anon ? "（匿名）" : ""}</p>`;
+  const heads = ["面向", ...(sm.selfLabels.length ? sm.selfLabels : ["自評"]), "主管評", "差距"];
+  h += `<h2>分數總覽（各面向平均）</h2><table><tr>${heads.map(x => `<th>${esc(x)}</th>`).join("")}</tr>` +
+    sm.selfDown.map(([t, svs, b, a]) => `<tr><td>${esc(t)}</td>${(svs.length ? svs : [null]).map(v => `<td>${f1(v)}</td>`).join("")}<td>${f1(b)}</td><td${a != null && b != null && Math.abs(a - b) >= 1 ? ' class="hi"' : ""}>${a != null && b != null ? (a - b > 0 ? "+" : "") + (a - b).toFixed(1) : "—"}</td></tr>`).join("") + `</table>`;
+  if (g.up.length) h += `<h2>同工評這位主管（平均）</h2><table><tr><th>面向</th><th>平均</th></tr>${sm.up.map(([t, a]) => `<tr><td>${esc(t)}</td><td>${f1(a)}</td></tr>`).join("")}</table>`;
+  const charts = radarData(pid);
+  if (charts.length) h += `<div class="radars">${charts.map(c => `<img alt="${esc(c.title)}" src="${drawRadar(c, "print").toDataURL("image/png")}">`).join("")}</div>`;
+  if (g.self.length) h += `<h1 class="part">一、自評</h1>` + g.self.map(r => respHTML(r, "")).join("");
+  if (g.down.length) h += `<h1 class="part">二、主管評同工</h1>` + g.down.map((r, i) => respHTML(r, raterLabel(r, i))).join("");
+  if (g.up.length) h += `<h1 class="part">三、同工評主管</h1>` + g.up.map((r, i) => respHTML(r, raterLabel(r, i))).join("");
+  return `<article>${h}</article>`;
+}
+function writerHTML(pid){
+  const g = received(pid), wr = written(pid); let h = `<h1>${esc(nameOf(pid))}　${esc(D.cycle.title)}</h1><p class="sub">他填寫的評比表</p>`;
+  if (g.self.length) h += `<h1 class="part">一、自評</h1>` + g.self.map(r => respHTML(r, "")).join("");
+  if (wr.up.length) h += `<h1 class="part">二、評主管（同工向上評比）</h1>` + wr.up.map(r => respHTML(r, nameOf(r.rater_id))).join("");
+  if (wr.down.length) h += `<h1 class="part">三、評同工（主管向下評比）</h1>` + wr.down.map(r => respHTML(r, nameOf(r.rater_id))).join("");
+  if (!g.self.length && !wr.up.length && !wr.down.length) h += `<p>還沒有送出任何表。</p>`;
+  return `<article>${h}</article>`;
+}
+function openPDF(title, articles){
+  const w = window.open("", "_blank");
+  if (!w) { toast("瀏覽器擋住了新視窗，請允許彈出視窗後再按一次"); return }
+  w.document.write(pdfDocHTML(title, articles));
+  w.document.close();
+  setTimeout(() => { try { w.focus(); w.print() } catch(e){} }, 600);
+}
+function pdfDocHTML(title, articles){
+  return `<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>
+    @page{size:A4;margin:14mm 14mm 16mm}
+    body{font-family:"PingFang TC","Noto Sans TC","Microsoft JhengHei",sans-serif;color:#1d2330;font-size:10.5pt;line-height:1.55;margin:0;background:#fff}
+    .bar{position:sticky;top:0;background:#2f5d8c;color:#fff;padding:10px 16px;font-size:14px;display:flex;gap:12px;align-items:center}
+    .bar button{font:inherit;padding:6px 14px;border-radius:8px;border:0;background:#fff;color:#2f5d8c;font-weight:600;cursor:pointer}
+    .doc{max-width:180mm;margin:0 auto;padding:12px}
+    article+article{break-before:page}
+    h1{font-size:17pt;margin:0 0 2px} h1.part{font-size:14pt;margin:18px 0 6px;border-bottom:2px solid #2f5d8c;padding-bottom:4px;break-after:avoid}
+    .sub{color:#6a7180;margin:0 0 10px}
+    h2{font-size:12.5pt;margin:14px 0 6px;break-after:avoid} h3{font-size:11pt;margin:12px 0 4px;color:#2f5d8c;break-after:avoid}
+    table{border-collapse:collapse;width:100%;margin:4px 0 8px} th,td{border:1px solid #d9d6cf;padding:4px 8px;text-align:left} th{background:#f1efea}
+    td.hi{color:#b3261e;font-weight:700}
+    .radars{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin:8px 0;break-inside:avoid} .radars img{width:84mm}
+    .resp{margin-top:6px} .info{margin:2px 0;color:#333} .legend{color:#6a7180;font-size:9pt;margin:2px 0 6px}
+    .it{display:flex;gap:8px;padding:3px 0;border-bottom:1px dotted #e3e1dc;break-inside:avoid} .sc{min-width:2.4em;text-align:center;font-weight:700;color:#2f5d8c;border:1px solid #2f5d8c;border-radius:4px;height:1.5em;line-height:1.5em}
+    .oq{margin:6px 0 8px;break-inside:avoid} .ot{font-weight:600} .oa{white-space:pre-wrap;background:#f6f5f2;border-radius:6px;padding:6px 10px;margin-top:3px}
+    @media print{.bar{display:none}.doc{padding:0;max-width:none}}
+  </style></head><body><div class="bar"><span style="flex:1">在列印視窗的「目的地／印表機」選「儲存為 PDF」</span><button onclick="print()">列印／存成 PDF</button></div><div class="doc">${articles.join("")}</div></body></html>`;
+}
+
 /* ---------- 匯出 ---------- */
 function viewExport(){
   const anonBox = el("label", {class:"row"}, el("input", {type:"checkbox", checked: anon ? true : null, onchange:ev=>{ anon = ev.target.checked }}), "匿名匯出（主管評、同工評的填寫人改成「主管 A」「同工 A」）");
@@ -373,6 +446,13 @@ function viewExport(){
         saveBlob(await zip.generateAsync({type:"blob"}), `${CFG.cycle}年度評比_全部填寫的表.zip`);
         b.disabled = false; b.textContent = "下載全部填寫的表";
       }}, "下載全部填寫的表")),
+    el("div", {class:"card"}, el("h3", {text:"全部同工的 PDF（一個檔，每人從新的一頁開始）"}),
+      el("p", {class:"small muted", text:"會開一個新視窗並跳出列印，請選「儲存為 PDF」。匿名設定照上面的勾選。"}),
+      el("div", {class:"row"},
+        el("button", {class:"btn primary", type:"button", onclick:()=>{ const ps = D.people.filter(p => { const g = received(p.id); return p.active && (g.self.length || g.down.length || g.up.length) });
+          if (!ps.length) return toast("還沒有資料"); openPDF(`${CFG.cycle}年度評比_全部被評報告`, ps.map(p => personHTML(p.id))) }}, "PDF：全部被評報告"),
+        el("button", {class:"btn", type:"button", onclick:()=>{ const ps = D.people.filter(p => { const g = received(p.id), w = written(p.id); return p.active && (g.self.length || w.up.length || w.down.length) });
+          if (!ps.length) return toast("還沒有資料"); openPDF(`${CFG.cycle}年度評比_全部填寫的表`, ps.map(p => writerHTML(p.id))) }}, "PDF：全部填寫的表"))),
     el("div", {class:"card"}, el("h3", {text:"分數明細（Excel 可開的 CSV）"}),
       el("p", {class:"small muted", text:"每一份表一列，包含每題分數，方便用 Excel 做統計。"}),
       el("button", {class:"btn", type:"button", onclick: exportCSV}, "下載 CSV")));
